@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
@@ -18,6 +18,7 @@ import {
   FileUp,
   LayoutDashboard,
   Landmark,
+  LogOut,
   PiggyBank,
   Plus,
   ReceiptText,
@@ -44,7 +45,7 @@ import {
   formatCurrency,
   initialFinanceData,
   paymentMethods,
-  readFinanceData,
+  parseFinanceData,
   transactionSchema,
   transactionTypes,
   type Asset,
@@ -58,33 +59,17 @@ import {
   type Transaction,
   type TransactionType,
 } from "@/lib/finance";
+import type { User } from "@supabase/supabase-js";
+import AuthForm from "@/app/auth-form";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import { queueFinanceSave } from "@/lib/supabase/save-queue";
 
-const storageKey = "patrimonio-finance-data-v1";
-const storageEventName = "patrimonio-finance-data-change";
-const hydrationSnapshot = "__server-render__";
-const storageReadError = "__storage-read-error__";
 const categoryColors = ["#0f766e", "#8b5cf6", "#f59e0b", "#ec4899", "#2563eb", "#64748b"];
 const subscribeToDate = () => () => {};
 const localDateKey = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const getBrowserToday = () => localDateKey(new Date());
 const getServerDate = () => "";
-const subscribeToFinanceData = (callback: () => void) => {
-  window.addEventListener("storage", callback);
-  window.addEventListener(storageEventName, callback);
-  return () => {
-    window.removeEventListener("storage", callback);
-    window.removeEventListener(storageEventName, callback);
-  };
-};
-const getFinanceSnapshot = () => {
-  try {
-    return window.localStorage.getItem(storageKey);
-  } catch {
-    return storageReadError;
-  }
-};
-const getServerFinanceSnapshot = () => hydrationSnapshot;
 const transactionEntrySchema = transactionSchema.extend({ date: z.string() });
 
 const navItems = [
@@ -234,39 +219,116 @@ function EmptyState({ children }: { children: ReactNode }) {
 }
 
 export default function Home() {
+  const supabase = useMemo(() => createSupabaseBrowserClient(), []);
   const [activeView, setActiveView] = useState<ViewName>("Visão geral");
   const [writeError, setWriteError] = useState("");
+  const [unsavedData, setUnsavedData] = useState<FinanceData | null>(null);
   const [notice, setNotice] = useState("");
   const [monthOverride, setMonthOverride] = useState("");
   const [showTransactionForm, setShowTransactionForm] = useState(false);
   const [importing, setImporting] = useState(false);
   const [reportYearOverride, setReportYearOverride] = useState("");
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(supabase !== null);
+  const [authError, setAuthError] = useState("");
+  const [loadedDataKey, setLoadedDataKey] = useState("");
+  const [loadErrorState, setLoadErrorState] = useState<{ key: string; message: string } | null>(null);
+  const [householdId, setHouseholdId] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [data, setData] = useState<FinanceData>(initialFinanceData);
   const browserToday = useSyncExternalStore(subscribeToDate, getBrowserToday, getServerDate);
-  const storageSnapshot = useSyncExternalStore(
-    subscribeToFinanceData,
-    getFinanceSnapshot,
-    getServerFinanceSnapshot,
-  );
-  const ready = storageSnapshot !== hydrationSnapshot && browserToday !== "";
-  const [data, loadError] = useMemo((): [FinanceData, string] => {
-    if (!ready) return [initialFinanceData, ""];
-    if (storageSnapshot === storageReadError) {
-      return [initialFinanceData, "Não foi possível acessar o armazenamento local do navegador."];
-    }
-    try {
-      return [readFinanceData(storageSnapshot), ""];
-    } catch (error) {
-      return [
-        initialFinanceData,
-        error instanceof Error ? error.message : "Não foi possível ler os dados locais.",
-      ];
-    }
-  }, [ready, storageSnapshot]);
-  const storageError = writeError || loadError;
+  const loadKey = user ? `${user.id}:${loadAttempt}` : "";
+  const loadError = loadErrorState?.key === loadKey ? loadErrorState.message : "";
+  const dataReady = Boolean(loadKey) && loadedDataKey === loadKey;
+  const dataError = writeError || authError;
   const month = monthOverride || browserToday.slice(0, 7);
   const setMonth = setMonthOverride;
   const reportYear = reportYearOverride || browserToday.slice(0, 4);
   const setReportYear = setReportYearOverride;
+
+  useEffect(() => {
+    if (!supabase) return;
+
+    let active = true;
+    void supabase.auth.getSession()
+      .then(({ data: sessionData, error }) => {
+        if (!active) return;
+        if (error) setAuthError(`Não foi possível verificar a sessão: ${error.message}`);
+        setUser(sessionData.session?.user ?? null);
+        setAuthLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setAuthError(
+          `Não foi possível verificar a sessão: ${
+            error instanceof Error ? error.message : "erro inesperado"
+          }`,
+        );
+        setAuthLoading(false);
+      });
+
+    const { data: authData } = supabase.auth.onAuthStateChange((event, session) => {
+      setUser(session?.user ?? null);
+      setAuthError("");
+      setWriteError("");
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        setLoadedDataKey("");
+        setHouseholdId(null);
+      }
+    });
+
+    return () => {
+      active = false;
+      authData.subscription.unsubscribe();
+    };
+  }, [supabase]);
+
+  useEffect(() => {
+    if (!user || !supabase) return;
+
+    let active = true;
+    const requestKey = `${user.id}:${loadAttempt}`;
+    const loadData = async () => {
+      try {
+        const { data: membership, error: membershipError } = await supabase
+          .from("household_members")
+          .select("household_id")
+          .eq("user_id", user.id)
+          .eq("role", "owner")
+          .maybeSingle();
+
+        if (!active) return;
+        if (membershipError) throw new Error(`Não foi possível localizar a família: ${membershipError.message}`);
+        if (!membership) {
+          throw new Error("Sua conta ainda não tem uma família associada. Confira a migration de inicialização do Supabase.");
+        }
+
+        setHouseholdId(membership.household_id);
+        const { data: storedData, error: dataError } = await supabase
+          .from("household_finance_data")
+          .select("data")
+          .eq("household_id", membership.household_id)
+          .maybeSingle();
+
+        if (!active) return;
+        if (dataError) throw new Error(`Não foi possível carregar os dados financeiros: ${dataError.message}`);
+        setData(storedData ? parseFinanceData(storedData.data) : initialFinanceData);
+        setHouseholdId(membership.household_id);
+        setLoadedDataKey(requestKey);
+      } catch (error) {
+        if (!active) return;
+        setLoadErrorState({
+          key: requestKey,
+          message: error instanceof Error ? error.message : "Os dados do Supabase estão inválidos.",
+        });
+      }
+    };
+
+    void loadData();
+    return () => {
+      active = false;
+    };
+  }, [user, supabase, loadAttempt]);
 
   const transactionForm = useForm({
     resolver: zodResolver(transactionEntrySchema),
@@ -347,22 +409,50 @@ export default function Home() {
     String(Number(reportYear) - index),
   );
 
+  const saveSnapshot = (snapshot: FinanceData, successMessage?: string) => {
+    if (!supabase || !householdId) {
+      setWriteError("Não foi possível identificar a família no Supabase.");
+      return false;
+    }
+
+    const save = async () => {
+      try {
+        const { error } = await supabase
+          .from("household_finance_data")
+          .upsert(
+            {
+              household_id: householdId,
+              data: snapshot,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "household_id" },
+          );
+        if (error) throw error;
+        setUnsavedData(null);
+        setWriteError("");
+        if (successMessage) setNotice(successMessage);
+      } catch (error) {
+        setUnsavedData(snapshot);
+        setWriteError(
+          `Não foi possível sincronizar com o Supabase: ${
+            error instanceof Error ? error.message : "erro inesperado"
+          }`,
+        );
+      }
+    };
+
+    queueFinanceSave(save);
+    return true;
+  };
+
   const updateData = (update: (current: FinanceData) => FinanceData, successMessage?: string) => {
-    if (loadError) {
-      setWriteError("Reinicie os dados locais antes de alterá-los.");
+    if (!dataReady || loadError || !supabase || !householdId) {
+      setWriteError("Os dados financeiros ainda não estão prontos para serem alterados.");
       return false;
     }
     const updated = update(data);
-    try {
-      window.localStorage.setItem(storageKey, JSON.stringify(updated));
-      setWriteError("");
-      window.dispatchEvent(new Event(storageEventName));
-      if (successMessage) setNotice(successMessage);
-      return true;
-    } catch {
-      setWriteError("Não foi possível salvar. O armazenamento local pode estar cheio ou indisponível.");
-      return false;
-    }
+    setData(updated);
+    return saveSnapshot(updated, successMessage);
   };
 
   const submitTransaction = transactionForm.handleSubmit((values) => {
@@ -752,18 +842,6 @@ export default function Home() {
     link.download = `patrimonio-financeiro-${currentMonthKey()}.json`;
     link.click();
     URL.revokeObjectURL(url);
-  };
-
-  const resetLocalData = () => {
-    if (!window.confirm("Isso apagará todos os dados salvos neste navegador. Deseja continuar?")) return;
-    try {
-      window.localStorage.removeItem(storageKey);
-      setWriteError("");
-      window.dispatchEvent(new Event(storageEventName));
-      setNotice("Os dados locais foram reiniciados.");
-    } catch {
-      setWriteError("Não foi possível remover os dados locais deste navegador.");
-    }
   };
 
   const renderTransactionForm = () => (
@@ -1221,6 +1299,46 @@ export default function Home() {
     }
   };
 
+  const signOut = async () => {
+    if (!supabase) return;
+    const { error } = await supabase.auth.signOut();
+    if (error) setAuthError(`Não foi possível sair da conta: ${error.message}`);
+  };
+
+  const retrySave = () => {
+    if (unsavedData) saveSnapshot(unsavedData, "Dados sincronizados com o Supabase.");
+  };
+
+  if (authLoading) {
+    return <main className="loading-state">Conectando à sua conta…</main>;
+  }
+
+  if (!user) {
+    return <AuthForm authError={authError} />;
+  }
+
+  if (loadError) {
+    return (
+      <main className="auth-page">
+        <section className="auth-card">
+          <div className="brand-mark auth-brand-mark"><TrendingUp size={19} /></div>
+          <h1>Não foi possível carregar seus dados</h1>
+          <p className="auth-error" role="alert">{loadError}</p>
+          <div className="auth-actions">
+            <button className="primary-button" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
+              Tentar novamente
+            </button>
+            <button className="secondary-button" onClick={signOut}>Sair</button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  if (!dataReady || !browserToday) {
+    return <main className="loading-state">Carregando dados financeiros do Supabase…</main>;
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1240,8 +1358,8 @@ export default function Home() {
           ))}
         </nav>
         <div className="sidebar-footer">
-          <div className="avatar">AF</div>
-          <div><strong>Visão familiar</strong><span>Dados neste dispositivo</span></div>
+          <div className="avatar">{(user.email?.[0] ?? "U").toLocaleUpperCase("pt-BR")}</div>
+          <div><strong>{user.email ?? "Conta familiar"}</strong><span>Dados protegidos por RLS</span></div>
           <ChevronDown size={15} />
         </div>
       </aside>
@@ -1250,17 +1368,18 @@ export default function Home() {
         <header className="topbar">
           <div><p className="eyebrow">{activeView}</p><h1>{activeView === "Visão geral" ? "Central financeira" : activeView}</h1></div>
           <div className="top-actions">
-            <span className="storage-badge"><span /> Armazenamento local</span>
+            <span className="storage-badge"><span /> Supabase</span>
             <button className="primary-button" onClick={() => { setActiveView("Movimentos"); setShowTransactionForm(true); }}><Plus size={17} /> Novo lançamento</button>
+            <button className="secondary-button sign-out-button" onClick={signOut} aria-label="Sair da conta" title="Sair da conta"><LogOut size={15} /><span>Sair</span></button>
           </div>
         </header>
 
         <section className="content">
-          {storageError && <div className="alert-box" role="alert"><span>{storageError}</span><button className="secondary-button" onClick={resetLocalData}>Reiniciar dados locais</button></div>}
+          {dataError && <div className="alert-box" role="alert"><span>{dataError}</span>{unsavedData && <button className="secondary-button" onClick={retrySave}>Tentar sincronizar novamente</button>}</div>}
           {notice && <div className="notice-message" role="status"><span>{notice}</span><button aria-label="Fechar mensagem" onClick={() => setNotice("")}>×</button></div>}
-          {!ready ? <div className="loading-state">Carregando dados salvos neste navegador…</div> : renderView()}
+          {renderView()}
           <footer className="app-footer">
-            <span>Seus dados ficam neste navegador; não há sincronização com servidor ou Supabase.</span>
+            <span>Dados armazenados no Supabase e isolados por políticas RLS.</span>
             <button className="text-button" onClick={exportData}><Download size={14} /> Exportar cópia</button>
           </footer>
         </section>

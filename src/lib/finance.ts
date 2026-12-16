@@ -197,7 +197,11 @@ export function readFinanceData(value: string | null): FinanceData {
     throw new Error("Os dados salvos localmente estão corrompidos.");
   }
 
-  const result = financeDataSchema.safeParse(parsed);
+  return parseFinanceData(parsed);
+}
+
+export function parseFinanceData(value: unknown): FinanceData {
+  const result = financeDataSchema.safeParse(value);
   if (!result.success) {
     throw new Error("Os dados salvos não correspondem ao formato financeiro esperado.");
   }

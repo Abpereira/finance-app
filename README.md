@@ -1,36 +1,47 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Patrimônio | Gestão Financeira
 
-## Getting Started
+Aplicação de gestão financeira familiar feita com Next.js, React e TypeScript.
 
-First, run the development server:
+## Supabase
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+O aplicativo oferece cadastro e login por e-mail/senha e salva os dados no Supabase. O estado financeiro atual é salvo como um documento JSONB por família em `household_finance_data`, protegido por RLS; as tabelas normalizadas da primeira migration são a base para uma futura migração dos formulários para operações relacionais. Os dados antigos do `localStorage` não são importados nem apagados.
+
+## Preparar o banco Supabase
+
+1. A migration inicial [`supabase/migrations/20261216000000_initial_finance_schema.sql`](./supabase/migrations/20261216000000_initial_finance_schema.sql) cria perfis, famílias, tabelas financeiras e políticas RLS.
+2. Execute também [`supabase/migrations/20261216010000_household_finance_data.sql`](./supabase/migrations/20261216010000_household_finance_data.sql) no SQL Editor. Essa tabela é usada pelo aplicativo atual para salvar e carregar o documento financeiro da família.
+3. Confirme no **Table Editor** a existência de `household_finance_data` e que RLS está habilitado.
+4. Em **Authentication → Providers**, habilite Email. Em **URL Configuration**, autorize a URL local `http://localhost:3000/**` e o domínio publicado do aplicativo.
+
+As migrations devem ser executadas uma única vez. Não apague tabelas existentes para reaplicá-las.
+
+## Chaves e variáveis de ambiente
+
+Para a aplicação cliente, use somente:
+
+```env
+NEXT_PUBLIC_SUPABASE_URL=https://seu-projeto.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sua_chave_publishable
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Configure essas variáveis em **Vercel → Settings → Environment Variables** e em `.env.local` para desenvolvimento. Não compartilhe nem coloque `SUPABASE_SECRET_KEY` no navegador, no GitHub ou em variáveis `NEXT_PUBLIC_*`; essa chave privilegiada não é necessária para as operações protegidas por RLS.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Para desenvolvimento local, copie `.env.example` para `.env.local` e preencha os mesmos valores públicos configurados na Vercel. Depois de alterar variáveis no Vercel, gere um novo deploy.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Desenvolvimento local
 
-## Learn More
+```bash
+npm install
+npm run dev
+```
 
-To learn more about Next.js, take a look at the following resources:
+Abra [http://localhost:3000](http://localhost:3000).
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Crie uma conta pela tela do aplicativo ou entre com uma conta existente. O trigger da migration inicial cria a família e as categorias para cada novo usuário do Supabase Auth.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Verificações
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm run lint
+npm run build
+```
